@@ -1186,6 +1186,16 @@ public class SyncService {
      * the summary the author wrote would exist nowhere. A field the change did not
      * mention is taken from the original, by the same rule as an accepted update: absent
      * means unchanged.
+     *
+     * <p><b>That fallback read is scoped to the project, and the scope is load-bearing.</b>
+     * {@code originalId} is the id the client sent, and this method is also reached from
+     * {@code createOrphanCopy}, where the project-scoped lookup already found nothing — so
+     * an unscoped sub-select reads whatever row that id names <em>anywhere</em>. A push
+     * into one's own project naming a document id from another author's then copied their
+     * synopsis and notes into the caller's project and announced it on the caller's feed:
+     * an index card is private writing about the manuscript, and the id can be learned
+     * from an export filename or a bug report. Scoped, an orphan copy gets null, which is
+     * correct — there is no original here to carry anything forward from.
      */
     private void insertDocumentRaw(UUID projectId, UUID deviceId, UUID id, String content, ChangeRequest change) {
         jdbc.sql("""
@@ -1193,9 +1203,15 @@ public class SyncService {
                     (id, content, search_text, word_count, synopsis, notes, version, updated_by_device_id)
                 VALUES (:id, CAST(:content AS jsonb), :searchText, :wordCount,
                         CASE WHEN CAST(:synopsisSent AS boolean) THEN :synopsis
-                             ELSE (SELECT synopsis FROM document WHERE id = :originalId) END,
+                             ELSE (SELECT d.synopsis FROM document d
+                                     JOIN binder_item b ON b.id = d.id
+                                    WHERE d.id = :originalId
+                                      AND b.project_id = :projectId) END,
                         CASE WHEN CAST(:notesSent AS boolean) THEN :notes
-                             ELSE (SELECT notes FROM document WHERE id = :originalId) END,
+                             ELSE (SELECT d.notes FROM document d
+                                     JOIN binder_item b ON b.id = d.id
+                                    WHERE d.id = :originalId
+                                      AND b.project_id = :projectId) END,
                         1, :deviceId)
                 """)
                 .param("id", id)
@@ -1207,6 +1223,7 @@ public class SyncService {
                 .param("notesSent", sent(change, "notes"))
                 .param("notes", optionalText(change, "notes"))
                 .param("originalId", change.entityId())
+                .param("projectId", projectId)
                 .param("deviceId", deviceId)
                 .update();
         recordChange(projectId, "document", id, "create", deviceId);

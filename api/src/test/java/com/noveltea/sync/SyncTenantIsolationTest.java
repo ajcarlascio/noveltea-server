@@ -11,6 +11,7 @@ import com.noveltea.support.AbstractPostgresTest;
 import com.noveltea.sync.dto.SyncDtos.ChangeRequest;
 import com.noveltea.sync.dto.SyncDtos.PushResponse;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -67,6 +68,47 @@ class SyncTenantIsolationTest extends AbstractPostgresTest {
     private String victimContent(UUID documentId) {
         return jdbc.sql("SELECT content::text FROM document WHERE id = :id")
                 .param("id", documentId).query(String.class).single();
+    }
+
+    @Test
+    @DisplayName("an orphan copy does not carry another project's index card into this one")
+    void orphanCopyDoesNotLeakForeignSynopsisOrNotes() {
+        // The index card is private writing about the manuscript. A push into THIS project
+        // naming a document id from ANOTHER one lands in createOrphanCopy, because the
+        // project-scoped lookup finds nothing — and the copy must be built from what the
+        // caller sent, never from the row that id happens to name elsewhere.
+        Victim victim = seedVictim();
+        jdbc.sql("UPDATE document SET synopsis = :s, notes = :n WHERE id = :id")
+                .param("s", "THEIR SECRET CARD")
+                .param("n", "THEIR SECRET NOTES")
+                .param("id", victim.documentId())
+                .update();
+
+        // No synopsis or notes key: "absent means leave alone", which is what reaches the
+        // CASE fallback in the insert.
+        PushResponse response = sync.push(projectId, deviceA,
+                List.of(documentUpdate(victim.documentId(), 1L, "my own words")));
+
+        UUID copyId = response.conflicts().get(0).conflictCopyId();
+        assertThat(copyId).as("the push is preserved as a copy").isNotNull();
+
+        Map<String, Object> copy = jdbc
+                .sql("SELECT synopsis, notes FROM document WHERE id = :id")
+                .param("id", copyId).query().singleRow();
+
+        assertThat(copy.get("synopsis"))
+                .as("a foreign project's synopsis must not appear in this project")
+                .isNull();
+        assertThat(copy.get("notes"))
+                .as("a foreign project's notes must not appear in this project")
+                .isNull();
+
+        // And the victim's own row is untouched.
+        Map<String, Object> theirs = jdbc
+                .sql("SELECT synopsis, notes FROM document WHERE id = :id")
+                .param("id", victim.documentId()).query().singleRow();
+        assertThat(theirs.get("synopsis")).isEqualTo("THEIR SECRET CARD");
+        assertThat(theirs.get("notes")).isEqualTo("THEIR SECRET NOTES");
     }
 
     @Test
